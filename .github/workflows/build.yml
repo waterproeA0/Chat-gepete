@@ -1,5 +1,5 @@
 
-name: Compilar Extreme Survival Ultimate
+name: Extreme Survival Ultimate - Java 26.4
 
 on:
   workflow_dispatch:
@@ -7,78 +7,229 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+concurrency:
+  group: extreme-survival-build
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: construir
+    name: Compilar mod NeoForge
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
+      # 1. Descargar el repositorio
       - name: Descargar proyecto
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
+      # 2. Instalar Java
       - name: Preparar Java 25
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
 
-      - name: Instalar Gradle
-        uses: gradle/actions/setup-gradle@v5
+      # 3. Instalar Gradle
+      - name: Preparar Gradle 9.9.3
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.9.3'
 
-      - name: Descomprimir proyecto
+      # 4. Comprobar el entorno
+      - name: Verificar herramientas
+        run: |
+          java -version
+          gradle --version
+          python3 --version
+          unzip -v | head -n 2
+
+      # 5. Localizar y descomprimir el proyecto
+      - name: Preparar código fuente
         shell: bash
         run: |
-          mkdir -p source
-          unzip -q ./*.zip -d source
+          set -euo pipefail
 
-          PROJECT_DIR="$(dirname "$(find source -name build.gradle -print -quit)")"
+          mapfile -t ZIP_FILES < <(
+            find . -maxdepth 1 -type f -iname '*source*.zip' -print
+          )
 
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: No se encontró build.gradle"
+          if [[ ${#ZIP_FILES[@]} -ne 1 ]]; then
+            echo "ERROR: Se esperaba exactamente un ZIP de código fuente."
+            echo "ZIP encontrados: ${#ZIP_FILES[@]}"
+            find . -maxdepth 1 -type f -iname '*.zip' -print
+            exit 1
+          fi
+
+          ZIP_FILE="${ZIP_FILES[0]}"
+          echo "Archivo encontrado: $ZIP_FILE"
+
+          unzip -tq "$ZIP_FILE"
+
+          SOURCE_DIR="$RUNNER_TEMP/extreme-survival-source"
+          mkdir -p "$SOURCE_DIR"
+
+          unzip -q "$ZIP_FILE" -d "$SOURCE_DIR"
+
+          BUILD_FILE="$(
+            grep -RIl \
+              --include='build.gradle' \
+              --exclude-dir='.gradle' \
+              'net.neoforged.moddev' \
+              "$SOURCE_DIR" | head -n 1 || true
+          )"
+
+          if [[ -z "$BUILD_FILE" ]]; then
+            echo "ERROR: No se encontró el build.gradle de NeoForge."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$BUILD_FILE")"
+
+          if [[ ! -f "$PROJECT_DIR/settings.gradle" ]]; then
+            echo "ERROR: No existe settings.gradle."
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Proyecto encontrado: $PROJECT_DIR"
 
-      - name: Corregir configuración de repositorios
+          echo "Proyecto localizado:"
+          echo "$PROJECT_DIR"
+          echo "Build file:"
+          echo "$BUILD_FILE"
+
+      # 6. Reparar definitivamente los repositorios
+      - name: Reparar settings.gradle
         shell: bash
         run: |
+          set -euo pipefail
+
           python3 - <<'PY'
           import os
+          import re
           from pathlib import Path
 
-          settings = Path(os.environ["PROJECT_DIR"]) / "settings.gradle"
-          content = settings.read_text()
+          project = Path(os.environ["PROJECT_DIR"])
+          settings = project / "settings.gradle"
 
-          content = content.replace(
-              "RepositoriesMode.PREFER_SETTINGS",
-              "RepositoriesMode.PREFER_PROJECT"
-          )
-          content = content.replace(
-              "RepositoriesMode.FAIL_ON_PROJECT_REPOS",
-              "RepositoriesMode.PREFER_PROJECT"
+          original = settings.read_text(encoding="utf-8")
+
+          match = re.search(
+              r"""(?m)^\s*rootProject\.name\s*=\s*(['"])(.*?)\1""",
+              original
           )
 
-          settings.write_text(content)
+          root_name = match.group(2) if match else "ExtremeSurvivalUltimateJava"
 
-          print("Configuración final:")
-          print(settings.read_text())
+          escaped_name = (
+              root_name
+              .replace("\\", "\\\\")
+              .replace("'", "\\'")
+          )
+
+          repaired = f"""pluginManagement {{
+              repositories {{
+                  gradlePluginPortal()
+                  maven {{
+                      url = 'https://maven.neoforged.net/releases'
+                  }}
+              }}
+          }}
+
+          rootProject.name = '{escaped_name}'
+          """
+
+          settings.write_text(repaired, encoding="utf-8")
+
+          print("settings.gradle reconstruido:")
+          print(settings.read_text(encoding="utf-8"))
+
+          if "PREFER_SETTINGS" in settings.read_text(encoding="utf-8"):
+              raise SystemExit("ERROR: Sigue presente PREFER_SETTINGS.")
           PY
 
-      - name: Compilar mod
+      # 7. Comprobar archivos esenciales
+      - name: Validar proyecto
         shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          gradle build --no-daemon
+          set -euo pipefail
 
-      - name: Guardar archivo JAR
-        uses: actions/upload-artifact@v4
+          cd "$PROJECT_DIR"
+
+          test -f build.gradle
+          test -f settings.gradle
+          test -d src
+
+          echo "Configuración del proyecto:"
+          grep -n "net.neoforged.moddev" build.gradle || true
+          grep -n "version =" build.gradle || true
+          echo "Archivos principales encontrados correctamente."
+
+      # 8. Compilar
+      - name: Compilar Extreme Survival Ultimate
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          gradle --stop || true
+
+          gradle clean build \
+            --no-daemon \
+            --no-parallel \
+            --max-workers=2 \
+            --stacktrace \
+            --console=plain
+
+      # 9. Verificar y preparar los JAR
+      - name: Verificar archivos JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUTPUT_DIR="$RUNNER_TEMP/extreme-survival-release"
+          mkdir -p "$OUTPUT_DIR"
+
+          FOUND=0
+
+          for JAR in "$PROJECT_DIR"/build/libs/*.jar; do
+            [[ -f "$JAR" ]] || continue
+
+            case "$JAR" in
+              *-sources.jar|*-javadoc.jar)
+                continue
+                ;;
+            esac
+
+            echo "Verificando: $JAR"
+            unzip -tq "$JAR"
+
+            cp "$JAR" "$OUTPUT_DIR/"
+            FOUND=1
+          done
+
+          if [[ "$FOUND" -ne 1 ]]; then
+            echo "ERROR: No se generó ningún JAR utilizable."
+            echo "Contenido de build/libs:"
+            ls -lah "$PROJECT_DIR/build/libs/" || true
+            exit 1
+          fi
+
+          echo "Archivos preparados:"
+          ls -lh "$OUTPUT_DIR"
+
+          sha256sum "$OUTPUT_DIR"/*.jar
+
+      # 10. Publicar el resultado como artefacto
+      - name: Guardar compilación
+        uses: actions/upload-artifact@v6
         with:
-          name: ExtremeSurvivalUltimate-Java-26.4
-          path: ${{ env.PROJECT_DIR }}/build/libs/*.jar
+          name: ExtremeSurvivalUltimate-Java-26.4-NeoForge
+          path: ${{ runner.temp }}/extreme-survival-release/*.jar
           if-no-files-found: error
-          retention-days: 7
+          compression-level: 0
+          retention-days: 14
           

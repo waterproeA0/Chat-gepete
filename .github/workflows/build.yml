@@ -3,17 +3,20 @@ name: Compilar Extreme Survival Ultimate
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches:
+      - main
 
 jobs:
   build:
+    name: construir
     runs-on: ubuntu-latest
+
     steps:
       - name: Descargar proyecto
         uses: actions/checkout@v4
 
       - name: Preparar Java 25
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
@@ -25,22 +28,31 @@ jobs:
 
       - name: Descomprimir proyecto
         run: |
-          mkdir source
+          mkdir -p source
           unzip -q ./*.zip -d source
           PROJECT_DIR="$(dirname "$(find source -name build.gradle -print -quit)")"
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: No se encontró build.gradle dentro del ZIP"
+            exit 1
+          fi
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Proyecto encontrado en: $PROJECT_DIR"
 
       - name: Preparar repositorios
         run: |
           sed -i 's/RepositoriesMode.PREFER_SETTINGS/RepositoriesMode.PREFER_PROJECT/' "$PROJECT_DIR/settings.gradle"
+          grep repositoriesMode "$PROJECT_DIR/settings.gradle"
 
       - name: Compilar mod
-        run: cd "$PROJECT_DIR" && gradle build --no-daemon
+        run: |
+          cd "$PROJECT_DIR"
+          gradle build --no-daemon
 
       - name: Guardar archivo JAR
         uses: actions/upload-artifact@v4
         with:
-          name: ExtremeSurvivalUltimate-Java
+          name: ExtremeSurvivalUltimate-Java-26.4
           path: ${{ env.PROJECT_DIR }}/build/libs/*.jar
           if-no-files-found: error
+          retention-days: 7
           
